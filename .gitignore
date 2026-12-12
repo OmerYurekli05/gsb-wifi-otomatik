@@ -1,0 +1,13 @@
+# Kisisel / calisma zamani dosyalari: ASLA yuklenmez
+kimlik.xml
+*.xml
+ayarlar.json
+*.log
+*.log.old
+teshis-*.html
+GSB-teshis.txt
+izleyici.pid
+dur.flag
+dpi-durduruldu.txt
+adaptor-yedek.json
+*.ico
