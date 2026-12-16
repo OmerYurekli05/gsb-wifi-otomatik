@@ -16,14 +16,14 @@ if (Test-Path $GsbPidFile) {
 if ($running) {
     # Izleyici kendi portal oturum cerezleriyle cikis yapsin
     New-Item -ItemType File -Path $GsbStopFlag -Force | Out-Null
-    if ($running.WaitForExit(25000)) {
+    if ($running.WaitForExit(90000)) {
         $res = Get-Content $GsbLogFile -Tail 6 -ErrorAction SilentlyContinue | Where-Object { $_ -match 'Portal cikisi:' } | Select-Object -Last 1
-        $portal = if ($res -match 'True$') { 'portal oturumu kapatildi' } else { 'portal cikis butonu bulunamadi (gunluge bakin)' }
+        $portal = if ($res -match 'True$') { 'portal oturumu kapatildi' } else { 'portal oturumu kapatilamadi ya da GSB aginda degilsiniz (gunluge bakin)' }
         $wifi = if (Get-Content $GsbLogFile -Tail 6 -ErrorAction SilentlyContinue | Where-Object { $_ -match 'netsh wlan disconnect' }) { ', WiFi kesildi' } else { '' }
         Show-Msg "Cikis yapildi: izleme durdu, $portal$wifi."
         exit 0
     }
-    Write-GsbLog 'Izleyici 25 sn icinde kapanmadi, zorla durduruluyor.'
+    Write-GsbLog 'Izleyici 90 sn icinde kapanmadi, zorla durduruluyor.'
     Stop-Process -Id $running.Id -Force -ErrorAction SilentlyContinue
     Remove-Item $GsbPidFile, $GsbStopFlag -ErrorAction SilentlyContinue
     [void](Restore-GsbDpiIfNeeded)

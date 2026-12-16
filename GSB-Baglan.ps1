@@ -2,7 +2,7 @@
 # Baglanti koparsa / portal oturumu duserse otomatik tekrar baglanir.
 # Gorev cubugu bildirim alaninda (saatin yaninda) bir simge gosterir:
 #   yesil = internet var, sari = baglaniyor, kirmizi = baglanti yok, gri = baska agdasiniz
-# Sag tik menusu: Simdi baglan / Gunlugu ac / Cikis yap
+# Sag tik menusu: Simdi baglan / Diger cihazi cikar / Kota / Gunluk / Cikis
 
 param([switch]$Once)   # -Once: tek seferlik giris dener ve cikar (izleme yok)
 
@@ -50,9 +50,15 @@ $icons = @{
 $script:session      = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 $script:state        = ''
 $script:failCount    = 0
+$script:bounceCount  = 0
 $script:nextLoginAt  = [datetime]::MinValue
 $script:busy         = $false
 $script:lastWifiTry  = [datetime]::MinValue
+$script:lastQuietQuota = [datetime]::MinValue
+$script:lowQuotaWarned = $false
+# Otomatik girisi durduran durum: 'BadCredentials' | 'Captcha' | $null.
+# Hesap kilitlenmesin diye bu durumda sadece kullanici "Simdi baglan" derse tekrar denenir.
+$script:authBlock    = $null
 
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = $icons.Busy
@@ -62,6 +68,8 @@ $notify.Visible = $true
 function Set-State([string]$st, [string]$text, [bool]$balloon = $true) {
     $notify.Icon = $icons[$st]
     $t = "GSB WiFi: $text"
+    $q = Format-GsbQuotaShort
+    if ($st -eq 'Online' -and $q) { $t = "GSB WiFi: bagli - $q" }
     if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
     $notify.Text = $t
     $statusItem.Text = "Durum: $text"
@@ -72,7 +80,38 @@ function Set-State([string]$st, [string]$text, [bool]$balloon = $true) {
     $script:state = "$st|$text"
 }
 
-function Invoke-Tick([bool]$force = $false) {
+# Simge ipucu icin kisa kota: "31,2/32 GB"
+function Format-GsbQuotaShort {
+    $saved = Get-GsbSavedQuota
+    if (-not $saved) { return '' }
+    $m = Get-GsbMainPackage $saved.Packages
+    if (-not $m) { return '' }
+    $ci = [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+    return ('{0}/{1} GB' -f ([math]::Round($m.RemainingMB / 1024, 1)).ToString($ci), ([math]::Round($m.TotalMB / 1024, 0)).ToString($ci))
+}
+
+function Update-QuotaUi {
+    $saved = Get-GsbSavedQuota
+    $txt = Format-GsbQuota $saved
+    if (-not $txt) { $quotaItem.Text = 'Kota: henuz okunmadi'; return }
+    $when = ''
+    try { $when = ' - ' + ([datetime]$saved.Time).ToString('HH:mm') } catch {}
+    $quotaItem.Text = "Kota: $txt$when"
+    $m = Get-GsbMainPackage $saved.Packages
+    $limit = 0.0; try { $limit = [double]$cfg.LowQuotaGB } catch {}
+    if ($m -and ($m.RemainingMB / 1024) -ge $limit) { $script:lowQuotaWarned = $false }   # kota yenilendiyse tekrar uyarabilsin
+    if ($m -and $limit -gt 0 -and -not $script:lowQuotaWarned -and ($m.RemainingMB / 1024) -lt $limit) {
+        $script:lowQuotaWarned = $true
+        $notify.ShowBalloonTip(6000, 'GSB WiFi: kota azaldi', "Ana kotanizda $([math]::Round($m.RemainingMB / 1024, 1)) GB kaldi.", 'Warning')
+    }
+}
+
+function Set-KickMenu([bool]$visible) {
+    $kickItem.Visible = $visible
+    $kickSep.Visible = $visible
+}
+
+function Invoke-Tick([bool]$force = $false, [bool]$kick = $false) {
     if ($script:busy) { return }
     $script:busy = $true
     try {
@@ -95,23 +134,63 @@ function Invoke-Tick([bool]$force = $false) {
             return
         }
         if ($net.State -eq 'Online') {
-            $script:failCount = 0
+            # Internet var: sifre/CAPTCHA engeli de kalkar (kullanici tarayicidan cozmus olabilir)
+            $script:failCount = 0; $script:bounceCount = 0; $script:authBlock = $null
+            Set-KickMenu $false
+            # GoodbyeDPI'ya dokunmadan, mumkunse 10 dk'da bir kota oku
+            if (((Get-Date) - $script:lastQuietQuota).TotalMinutes -ge 10) {
+                $script:lastQuietQuota = Get-Date
+                if (Update-GsbQuotaQuiet $cfg $script:session) { Update-QuotaUi }
+            }
             Set-State 'Online' 'Bagli, internet var'
             return
         }
-        if (-not $force -and (Get-Date) -lt $script:nextLoginAt) {
-            Set-State 'Offline' ("Internet yok, {0:N0} sn sonra tekrar" -f ($script:nextLoginAt - (Get-Date)).TotalSeconds) $false
-            return
+        if (-not $force) {
+            if ($script:authBlock -eq 'BadCredentials') { Set-State 'Offline' 'Sifre hatali: otomatik giris durdu (menu > TC/sifre)' $false; return }
+            if ($script:authBlock -eq 'Captcha') { Set-State 'Offline' 'Portal CAPTCHA istiyor: tarayicidan bir kez giris yapin' $false; return }
+            if ((Get-Date) -lt $script:nextLoginAt) {
+                Set-State 'Offline' ("Internet yok, {0:N0} sn sonra tekrar" -f ($script:nextLoginAt - (Get-Date)).TotalSeconds) $false
+                return
+            }
         }
-        Set-State 'Busy' 'Portala giris yapiliyor...' $false
+        $msg = if ($kick) { 'Diger cihaz cikariliyor ve giris yapiliyor...' } else { 'Portala giris yapiliyor...' }
+        Set-State 'Busy' $msg $false
         $script:session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-        $r = Invoke-GsbLogin $cfg $script:session
+        $r = if ($kick) { Invoke-GsbLogin $cfg $script:session -AllowKick } else { Invoke-GsbLogin $cfg $script:session }
+        if ($r -ne 'LoginBounced') { $script:bounceCount = 0 }
         switch ($r) {
-            'OK' { $script:failCount = 0; Set-State 'Online' 'Giris yapildi, internet var' }
+            'OK' {
+                $script:failCount = 0; $script:authBlock = $null
+                Set-KickMenu $false
+                Update-QuotaUi
+                Set-State 'Online' 'Giris yapildi, internet var'
+            }
             'BadCredentials' {
-                # Hesap kilitlenmesin diye 10 dk bekle
-                $script:nextLoginAt = (Get-Date).AddMinutes(10)
-                Set-State 'Offline' 'TC/sifre hatali olabilir (menu > Sifreyi degistir)'
+                $script:authBlock = 'BadCredentials'
+                Set-State 'Offline' 'TC/sifre hatali: otomatik giris durdu (menu > TC/sifre)'
+            }
+            'LoginBounced' {
+                $script:bounceCount++
+                if ($script:bounceCount -ge 3) {
+                    $script:authBlock = 'BadCredentials'
+                    Set-State 'Offline' 'Giris 3 kez geri dondu: sifre hatali olabilir, durdu'
+                } else {
+                    $script:nextLoginAt = (Get-Date).AddMinutes(2)
+                    Set-State 'Offline' 'Giris geri dondu (portal yogun olabilir), 2 dk sonra tekrar'
+                }
+            }
+            'Captcha' {
+                $script:authBlock = 'Captcha'
+                Set-State 'Offline' 'Portal CAPTCHA istiyor: tarayicidan bir kez giris yapin'
+            }
+            'OtherDevice' {
+                $script:nextLoginAt = (Get-Date).AddMinutes(5)
+                if ([string]$cfg.OtherDevicePolicy -eq 'never') {
+                    Set-State 'Offline' 'Hesabiniz baska cihazda acik (5 dk sonra tekrar)'
+                } else {
+                    Set-KickMenu $true
+                    Set-State 'Offline' 'Hesap baska cihazda acik: menu > Diger cihazi cikar'
+                }
             }
             'NoCredentials' { Set-State 'Offline' 'Kayitli TC/sifre yok' }
             'DpiBlocked' {
@@ -136,6 +215,25 @@ function Invoke-Tick([bool]$force = $false) {
     } finally { $script:busy = $false }
 }
 
+function Invoke-ManualConnect([bool]$kick = $false) {
+    $script:nextLoginAt = [datetime]::MinValue
+    $script:authBlock = $null
+    $script:bounceCount = 0
+    Invoke-Tick $true $kick
+}
+
+function Invoke-QuotaRefresh {
+    if ($script:busy) { return }
+    $script:busy = $true
+    try {
+        $quotaItem.Text = 'Kota: okunuyor...'
+        $qs = $script:session
+        $r = Invoke-GsbWithPortalDns $cfg { Update-GsbQuotaCore $cfg $qs }
+        if (-not $r -or $r -is [string]) { $notify.ShowBalloonTip(3000, 'GSB WiFi', 'Kota okunamadi (portala giris yapilmis olmali).', 'Warning') }
+        Update-QuotaUi
+    } catch { Write-GsbLog "Kota hatasi: $($_.Exception.Message)" } finally { $script:busy = $false }
+}
+
 function Stop-Izleyici([bool]$logout) {
     $timer.Stop(); $flagTimer.Stop()
     if ($logout) {
@@ -158,16 +256,25 @@ function Stop-Izleyici([bool]$logout) {
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $statusItem = $menu.Items.Add('Durum: baslatiliyor')
 $statusItem.Enabled = $false
+$quotaItem = $menu.Items.Add('Kota: henuz okunmadi')
+$quotaItem.Enabled = $false
 [void]$menu.Items.Add('-')
-$menu.Items.Add('Simdi baglan / giris yap').add_Click({ $script:nextLoginAt = [datetime]::MinValue; Invoke-Tick $true })
+$menu.Items.Add('Simdi baglan / giris yap').add_Click({ Invoke-ManualConnect $false })
+$kickItem = $menu.Items.Add('Diger cihazi cikar ve baglan')
+$kickItem.add_Click({ Invoke-ManualConnect $true })
+$kickSep = New-Object System.Windows.Forms.ToolStripSeparator
+[void]$menu.Items.Add($kickSep)
+$menu.Items.Add('Kotayi yenile').add_Click({ Invoke-QuotaRefresh })
 $menu.Items.Add('Gunlugu ac').add_Click({ if (Test-Path $GsbLogFile) { Start-Process notepad.exe $GsbLogFile } })
 $menu.Items.Add('Teshis raporu olustur').add_Click({ Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\GSB-Teshis.ps1`"" })
-$menu.Items.Add('TC / sifreyi degistir').add_Click({ if (Set-GsbCredential) { $script:nextLoginAt = [datetime]::MinValue; Invoke-Tick $true } })
+$menu.Items.Add('TC / sifreyi degistir').add_Click({ if (Set-GsbCredential) { Invoke-ManualConnect $false } })
 [void]$menu.Items.Add('-')
 $menu.Items.Add('Cikis yap (portal + WiFi kapat)').add_Click({ Stop-Izleyici $true })
 $menu.Items.Add('Sadece izlemeyi durdur').add_Click({ Stop-Izleyici $false })
 $notify.ContextMenuStrip = $menu
-$notify.add_DoubleClick({ $script:nextLoginAt = [datetime]::MinValue; Invoke-Tick $true })
+$notify.add_DoubleClick({ Invoke-ManualConnect $false })
+Set-KickMenu $false
+Update-QuotaUi
 
 # ---- zamanlayicilar
 $timer = New-Object System.Windows.Forms.Timer

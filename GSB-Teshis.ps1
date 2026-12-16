@@ -22,6 +22,9 @@ function Add-Page($title, $url, $rawName) {
         if ($rawName) { $r.Content | Set-Content -Path (Join-Path $GsbDir $rawName) -Encoding UTF8 }
         $out.Add("Son adres: $($r.BaseResponse.ResponseUri)  HTTP $([int]$r.StatusCode)")
         $out.Add("Cerezler: " + (($s.Cookies.GetCookies($r.BaseResponse.ResponseUri) | ForEach-Object { $_.Name }) -join ', '))
+        $out.Add("Sayfa turu: $(Get-GsbPageKind $r.Content $r.BaseResponse.ResponseUri.AbsoluteUri)")
+        $qp = @(Get-GsbQuotaFromHtml $r.Content)
+        if ($qp) { $out.Add("Kota paketleri: " + (($qp | ForEach-Object { "$($_.Type) $([math]::Round($_.RemainingMB))/$([math]::Round($_.TotalMB)) MB" }) -join ' | ')) }
         $forms = Get-GsbForms $r.Content $r.BaseResponse.ResponseUri.AbsoluteUri
         $out.Add("Form sayisi: $(@($forms).Count)")
         $n = 0

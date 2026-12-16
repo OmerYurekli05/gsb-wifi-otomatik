@@ -38,6 +38,15 @@ function Get-GsbConfig {
         # Giris sirasinda bu servisler kisa sure durdurulur, sonra tekrar baslatilir.
         PauseDpiForLogin      = $true
         DpiServicePattern     = 'goodbyedpi|zapret|winws'
+        # Hesap baska cihazda acikken (portal "maksimum cihaz hakki dolu"):
+        #   'ask'   = bildir, tepsi menusunden onaylarsan diger cihazi cikar (varsayilan)
+        #   'auto'  = sormadan diger cihazin oturumunu sonlandir ve gir
+        #   'never' = sadece bildir, asla sonlandirma
+        OtherDevicePolicy     = 'ask'
+        # Kalan ana kota bu degerin (GB) altina inince bir kez uyar. 0 = kapali.
+        LowQuotaGB            = 2
+        # Portal istekleri icin zaman asimi (sn). Yogun saatte kisa tutmak tepsiyi dondurmaz.
+        PortalTimeoutSec      = 10
     }
     if (Test-Path $GsbConfigFile) {
         try {
@@ -46,6 +55,7 @@ function Get-GsbConfig {
         } catch { Write-GsbLog "ayarlar.json okunamadi: $($_.Exception.Message)" }
     }
     if ($cfg.SkipCertCheck) { Enable-GsbSkipCert }
+    try { $Global:GsbWebTimeoutSec = [math]::Max(3, [int]$cfg.PortalTimeoutSec) } catch { $Global:GsbWebTimeoutSec = 10 }
     return [pscustomobject]$cfg
 }
 
@@ -320,7 +330,7 @@ function Get-GsbForms([string]$html, [string]$baseUrl) {
             $type = if ($a['type']) { $a['type'].ToLower() } elseif ($isButton) { 'submit' } else { 'text' }
             $inner = [System.Net.WebUtility]::HtmlDecode(($im.Groups[3].Value -replace '<[^>]+>', '')).Trim()
             $label = if ($isButton -and $inner) { $inner } elseif ($a['value']) { $a['value'] } else { $inner }
-            $inputs += [pscustomobject]@{ Name = $a['name']; Type = $type; Value = $a['value']; Label = $label }
+            $inputs += [pscustomobject]@{ Name = $a['name']; Type = $type; Value = $a['value']; Label = $label; Id = $a['id'] }
         }
         $forms += [pscustomobject]@{
             Action = $action
@@ -375,8 +385,9 @@ function Get-GsbLogoutPlan($forms) {
 }
 
 # ---------------------------------------------------------------- portal islemleri
+$Global:GsbWebTimeoutSec = 10
 function Invoke-GsbWeb($uri, $session, $method = 'GET', $body = $null, $headers = $null) {
-    $p = @{ Uri = $uri; WebSession = $session; UseBasicParsing = $true; TimeoutSec = 15; UserAgent = $GsbUA; Method = $method; ErrorAction = 'Stop' }
+    $p = @{ Uri = $uri; WebSession = $session; UseBasicParsing = $true; TimeoutSec = $GsbWebTimeoutSec; UserAgent = $GsbUA; Method = $method; ErrorAction = 'Stop' }
     if ($body) { $p.Body = $body; $p.ContentType = 'application/x-www-form-urlencoded' }
     if ($headers) { $p.Headers = $headers }
     return Invoke-WebRequest @p
@@ -407,11 +418,196 @@ function Invoke-GsbWithPortalDns($cfg, [scriptblock]$action) {
     }
 }
 
-# Donus: 'OK' | 'BadCredentials' | 'NoForm' | 'Error' | 'NoCredentials' | 'NoDns' | 'DpiBlocked'
-function Invoke-GsbLogin($cfg, $session) {
+# ---------------------------------------------------------------- portal sayfa turleri
+# Portal isaret metinleri; ASCII tutmak icin Turkce harfler \u kacisli.
+$Global:GsbRx = @{
+    MaxDevice = 'maksimum\s*cihaz\s*hakk[i\u0131]\s*dolu|maksimum\s*giri[s\u015f]\s*say[i\u0131]s[i\u0131]na\s*ula[s\u015f]t[i\u0131]n[i\u0131]z|maximum\s*(device|login)\s*(limit|count|reached|hakk)?|maximum\s*number\s*of\s*(devices|logins|sessions)|maksimumcihazhakkidolu'
+    MaxDeviceUrl = 'maksimumcihaz|maxdevice'
+    Captcha   = 'captcha|recaptcha|do[g\u011f]rulama\s*kodu|g[u\u00fc]venlik\s*kodu|tek\s*kullan[i\u0131]ml[i\u0131]k\s*[s\u015f]ifre'
+    BadCred   = 'kullan[i\u0131]c[i\u0131]\s*ad[i\u0131]\s*veya\s*[s\u015f]ifre\s*hatal[i\u0131]|invalid\s*username\s*or\s*password|bad\s*credentials|hatal[i\u0131]\s*[s\u015f]ifre|kimlik\s*do[g\u011f]rulama\s*ba[s\u015f]ar[i\u0131]s[i\u0131]z|login_error'
+    BadCredUrl = '[?&/](error|fail|hata|denied)'
+    LoggedIn  = 'id\s*=\s*["''](mainPanel:kota|servisUpdateForm)["'']'
+    KickButton = 'sonland|durdur|end\s*session|terminate|disconnect'
+}
+$Global:GsbRxOpt = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant'
+
+function Test-GsbRx([string]$text, [string]$key) {
+    if (-not $text) { return $false }
+    return [regex]::IsMatch($text, $GsbRx[$key], $GsbRxOpt)
+}
+
+# Script/style/head bolumleri cikarilmis HTML (login.html'de kullanilmayan bir captcha scripti var).
+function Get-GsbBodyHtml([string]$html) {
+    return [regex]::Replace([string]$html, '(?is)<script\b.*?</script>|<style\b.*?</style>|<head\b.*?</head>', ' ')
+}
+
+# Sayfa turu: 'MaxDevice' | 'Captcha' | 'BadCredentials' | 'LoggedIn' | 'LoginForm' | 'Unknown'
+# -AfterPost: hatali sifre isaretleri sadece giris POST'unun yanitinda aranir.
+function Get-GsbPageKind([string]$html, [string]$url, [switch]$AfterPost) {
+    $body = Get-GsbBodyHtml $html
+    $text = [System.Net.WebUtility]::HtmlDecode(([regex]::Replace($body, '<[^>]+>', ' ')))
+    $path = ''
+    try { $u = [Uri]$url; $path = $u.AbsolutePath + $u.Query } catch {}
+    if (Test-GsbRx $path 'MaxDeviceUrl') { return 'MaxDevice' }
+    # Giris yapilmis sayfa once: yardim/altbilgi metni yanlislikla MaxDevice/Captcha sayilmasin
+    # (yanlis MaxDevice, "diger cihazi cikar" ile kendi oturumunu kapatabilirdi).
+    if (Test-GsbRx $html 'LoggedIn') { return 'LoggedIn' }
+    if (Test-GsbRx $text 'MaxDevice') { return 'MaxDevice' }
+    if (Test-GsbRx $body 'Captcha') { return 'Captcha' }
+    if ($AfterPost -and ((Test-GsbRx $text 'BadCred') -or (Test-GsbRx $path 'BadCredUrl'))) { return 'BadCredentials' }
+    if ([regex]::IsMatch($body, '(?is)<input\b[^>]*type\s*=\s*["'']?password')) { return 'LoginForm' }
+    return 'Unknown'
+}
+
+# ---------------------------------------------------------------- baska cihaz bagli: diger oturumu sonlandir
+# "maksimumCihazHakkiDolu" sayfasindaki Sonlandir butonunu PrimeFaces ajax ile gonderir.
+function Invoke-GsbKickOtherDevice($cfg, $session, [string]$html, [string]$pageUrl) {
+    $forms = @(Get-GsbForms $html $pageUrl | Where-Object { $_.Action -notmatch '(?i)locale' -and $_.Html -notmatch '(?i)localeChangeForm' })
+    $form = $null; $btn = $null
+    foreach ($f in $forms) {
+        $b = $f.Inputs | Where-Object { $_.Type -in @('submit', 'button') -and ((Test-GsbRx $_.Label 'KickButton') -or (Test-GsbRx $_.Name 'KickButton')) } | Select-Object -First 1
+        if ($b) { $form = $f; $btn = $b; break }
+    }
+    if (-not $form) {
+        $form = $forms | Where-Object { Test-GsbRx $_.Action 'MaxDeviceUrl' } | Select-Object -First 1
+        if ($form) { $btn = $form.Inputs | Where-Object { $_.Type -in @('submit', 'button') } | Select-Object -First 1 }
+    }
+    if (-not $form -or -not $btn) { Write-GsbLog 'Baska cihaz sayfasinda sonlandirma butonu bulunamadi.'; return $false }
+    if (-not (Test-GsbTrustedUrl $cfg $form.Action)) { Write-GsbLog "GUVENLIK: Sonlandirma formu portal disi adrese gidiyor ($($form.Action)), gonderilmedi."; return $false }
+    $source = if ($btn.Id) { $btn.Id } else { $btn.Name }
+    $param = if ($btn.Name) { $btn.Name } else { $btn.Id }
+    if (-not $source) { Write-GsbLog 'Sonlandirma butonunun kimligi yok.'; return $false }
+    $body = [ordered]@{}
+    foreach ($i in $form.Inputs) { if ($i.Name -and $i.Type -eq 'hidden') { $body[$i.Name] = [string]$i.Value } }
+    $body['javax.faces.partial.ajax'] = 'true'
+    $body['javax.faces.partial.execute'] = '@all'
+    $body['javax.faces.partial.render'] = '@all'
+    $body['javax.faces.source'] = $source
+    $body[$param] = $param
+    $origin = 'https://' + ([Uri]$cfg.PortalUrl).Host
+    $headers = @{ 'Faces-Request' = 'partial/ajax'; 'X-Requested-With' = 'XMLHttpRequest'; 'Accept' = 'application/xml, text/xml, */*; q=0.01'; 'Referer' = $pageUrl; 'Origin' = $origin }
+    try {
+        Write-GsbLog "Diger cihazin oturumu sonlandiriliyor ($source)."
+        $r = Invoke-GsbWeb $form.Action $session 'POST' $body $headers
+        $content = [string]$r.Content
+        $m = [regex]::Match($content, '(?i)<redirect\s+url="([^"]+)"')
+        if ($m.Success) {
+            $red = ([Uri]::new([Uri]$form.Action, [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value))).AbsoluteUri
+            if (Test-GsbTrustedUrl $cfg $red) { try { Invoke-GsbWeb $red $session | Out-Null } catch {} }
+            return $true
+        }
+        if ([int]$r.StatusCode -lt 400 -and $content -notmatch '(?i)<error') { return $true }
+        Write-GsbLog "Sonlandirma reddedildi (HTTP $([int]$r.StatusCode))."
+        return $false
+    } catch {
+        Write-GsbLog "Sonlandirma hatasi: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# ---------------------------------------------------------------- kota
+# "1.234,5" / "1,234.5" / "5112.47" / "5120,0" -> double
+function ConvertTo-GsbNumber([string]$s) {
+    $t = ([string]$s -replace '[^\d\.,\-]', '')
+    if (-not $t) { return $null }
+    $lastDot = $t.LastIndexOf('.'); $lastComma = $t.LastIndexOf(',')
+    if ($lastDot -ge 0 -and $lastComma -ge 0) {
+        if ($lastComma -gt $lastDot) { $t = $t.Replace('.', '').Replace(',', '.') } else { $t = $t.Replace(',', '') }
+    } elseif ($lastComma -ge 0) {
+        if ($t -match '^\-?\d{1,3}(,\d{3})+$') { $t = $t.Replace(',', '') } else { $t = $t.Replace(',', '.') }
+    } elseif ($lastDot -ge 0) {
+        if ($t -match '^\-?\d{1,3}(\.\d{3}){2,}$') { $t = $t.Replace('.', '') }
+    }
+    $v = 0.0
+    if ([double]::TryParse($t, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $v }
+    return $null
+}
+
+# Giris yapilmis portal sayfasindan paketleri okur. Ad/TC gibi kisisel bilgi OKUNMAZ.
+# Donus: paket listesi (Type, TotalMB, RemainingMB, EndDate, RemainingTime) ya da bos.
+function Get-GsbQuotaFromHtml([string]$html) {
+    $cells = @([regex]::Matches((Get-GsbBodyHtml $html), '(?is)<td\b[^>]*>(.*?)</td>') | ForEach-Object {
+            ([System.Net.WebUtility]::HtmlDecode(($_.Groups[1].Value -replace '<[^>]+>', ' ')) -replace '\s+', ' ').Trim()
+        })
+    $pk = @(); $cur = $null
+    for ($i = 0; $i -lt $cells.Count; $i++) {
+        $label = ($cells[$i] -replace '\s*:\s*$', '').Trim()
+        $val = if ($i + 1 -lt $cells.Count) { $cells[$i + 1] } else { '' }
+        $o = $GsbRxOpt
+        if ([regex]::IsMatch($label, '^(package\s*type|paket\s*tipi)$', $o)) {
+            if ($cur) { $pk += [pscustomobject]$cur }
+            $cur = [ordered]@{ Type = $val; TotalMB = $null; RemainingMB = $null; EndDate = ''; RemainingTime = '' }
+        } elseif ($cur) {
+            if ([regex]::IsMatch($label, '^(total\s*quota|toplam\s*kota)(\s*\(mb\))?$', $o)) { $cur.TotalMB = ConvertTo-GsbNumber $val }
+            elseif ([regex]::IsMatch($label, '^(total\s*remaining\s*quota|remaining\s*quota|toplam\s*kalan\s*kota|kalan\s*kota)(\s*\(mb\))?$', $o)) { $cur.RemainingMB = ConvertTo-GsbNumber $val }
+            elseif ([regex]::IsMatch($label, '^(expiration\s*date|end\s*date|sona\s*erme\s*tarihi|biti[s\u015f]\s*tarihi)$', $o)) { $cur.EndDate = $val }
+            elseif ([regex]::IsMatch($label, '^(remaining\s*quota\s*time|remaining\s*time|kalan\s*kota\s*zaman[i\u0131])$', $o)) { $cur.RemainingTime = $val }
+        }
+    }
+    if ($cur) { $pk += [pscustomobject]$cur }
+    return @($pk | Where-Object { $null -ne $_.TotalMB -and $null -ne $_.RemainingMB })
+}
+
+# Ana paket: "Total/Toplam/Genel" adli olan, yoksa en buyuk paket.
+function Get-GsbMainPackage($packages) {
+    $p = @($packages)
+    if (-not $p) { return $null }
+    $main = $p | Where-Object { [regex]::IsMatch([string]$_.Type, '^(total|toplam|genel|genel\s*kota|ana\s*paket)$', $GsbRxOpt) } | Select-Object -First 1
+    if ($main) { return $main }
+    return ($p | Sort-Object TotalMB -Descending | Select-Object -First 1)
+}
+
+$Global:GsbQuotaFile = Join-Path $GsbDir 'kota.json'
+function Save-GsbQuota($packages) {
+    $p = @($packages)
+    if (-not $p) { return }
+    try {
+        [pscustomobject]@{ Time = (Get-Date).ToString('s'); Packages = $p } | ConvertTo-Json -Depth 4 | Set-Content -Path $GsbQuotaFile -Encoding UTF8
+    } catch {}
+}
+function Get-GsbSavedQuota {
+    if (-not (Test-Path $GsbQuotaFile)) { return $null }
+    try { return (Get-Content $GsbQuotaFile -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+# Kisa ozet: "Kalan 31,2 / 32 GB (bitis 31.12.2026)"
+function Format-GsbQuota($saved) {
+    if (-not $saved) { return '' }
+    $m = Get-GsbMainPackage $saved.Packages
+    if (-not $m) { return '' }
+    $ci = [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+    $s = 'Kalan {0} / {1} GB' -f ([math]::Round($m.RemainingMB / 1024, 1)).ToString($ci), ([math]::Round($m.TotalMB / 1024, 1)).ToString($ci)
+    if ($m.EndDate) { $s += " (bitis $($m.EndDate))" }
+    return $s
+}
+
+# Portal sayfasini okuyup kotayi kaydeder (DNS hazir olmali). Donus: paketler ya da $null.
+function Update-GsbQuotaCore($cfg, $session) {
+    if (-not $session) { $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession }
+    try {
+        $r = Invoke-GsbWeb $cfg.PortalUrl $session
+        if (-not (Test-GsbTrustedUrl $cfg $r.BaseResponse.ResponseUri.AbsoluteUri)) { return $null }
+        if ((Get-GsbPageKind $r.Content $r.BaseResponse.ResponseUri.AbsoluteUri) -ne 'LoggedIn') { return $null }
+        $p = Get-GsbQuotaFromHtml $r.Content
+        if ($p) { Save-GsbQuota $p; Write-GsbLog ("Kota guncellendi: " + (Format-GsbQuota (Get-GsbSavedQuota))) }
+        return $p
+    } catch { Write-GsbLog "Kota okunamadi: $($_.Exception.Message)"; return $null }
+}
+
+# GoodbyeDPI'ya dokunmadan kota: sadece portal adi zaten cozulebiliyorsa.
+function Update-GsbQuotaQuiet($cfg, $session = $null) {
+    if (-not (Test-GsbPortalDns $cfg)) { return $null }
+    return (Update-GsbQuotaCore $cfg $session)
+}
+
+# Donus: 'OK' | 'BadCredentials' | 'LoginBounced' | 'Captcha' | 'OtherDevice' | 'NoForm' | 'Error'
+#        | 'NoCredentials' | 'NoDns' | 'DpiBlocked'
+# -AllowKick: hesap baska cihazda aciksa (ayar ne olursa olsun) diger oturumu sonlandir.
+function Invoke-GsbLogin($cfg, $session, [switch]$AllowKick) {
     if (-not (Get-GsbCredential)) { Write-GsbLog 'Kayitli kimlik yok.'; return 'NoCredentials' }
     if ((Test-GsbInternet $cfg).State -eq 'Online') { return 'OK' }
-    return (Invoke-GsbWithPortalDns $cfg { Invoke-GsbLoginCore $cfg $session })
+    $kick = [bool]$AllowKick -or ([string]$cfg.OtherDevicePolicy -eq 'auto')
+    return (Invoke-GsbWithPortalDns $cfg { Invoke-GsbLoginCore $cfg $session $kick })
 }
 
 # Guvenlik: TC/sifre SADECE https ve portal adresiyle (PortalUrl'deki host) birebir ayni adrese gider.
@@ -423,7 +619,24 @@ function Test-GsbTrustedUrl($cfg, [string]$url) {
     } catch { return $false }
 }
 
-function Invoke-GsbLoginCore($cfg, $session) {
+# Giris sayfasini acar, guvenlik kontrollerinden gecirir. Donus: @{ Kind; Url; Content; Forms } ya da hata dizesi.
+function Open-GsbLoginPage($cfg, $session, [string]$start) {
+    $r = Invoke-GsbWeb $start $session
+    $baseUrl = if ($r.BaseResponse.ResponseUri) { $r.BaseResponse.ResponseUri.AbsoluteUri } else { $start }
+    $kind = Get-GsbPageKind $r.Content $baseUrl
+    if ($kind -in @('Unknown') -and $start -ne $cfg.PortalUrl) {
+        $r = Invoke-GsbWeb $cfg.PortalUrl $session
+        $baseUrl = $r.BaseResponse.ResponseUri.AbsoluteUri
+        $kind = Get-GsbPageKind $r.Content $baseUrl
+    }
+    if (-not (Test-GsbTrustedUrl $cfg $baseUrl)) {
+        Write-GsbLog "GUVENLIK: Giris sayfasi portal disi bir adrese yonlendi ($(([Uri]$baseUrl).Host)). TC/sifre gonderilmedi."
+        return 'Error'
+    }
+    return [pscustomobject]@{ Kind = $kind; Url = $baseUrl; Content = [string]$r.Content; Forms = @(Get-GsbForms $r.Content $baseUrl) }
+}
+
+function Invoke-GsbLoginCore($cfg, $session, [bool]$allowKick = $false) {
     $cred = Get-GsbCredential
     if (-not $cred) { Write-GsbLog 'Kayitli kimlik yok. GSB-Kurulum.ps1 calistirin.'; return 'NoCredentials' }
     $probe = Test-GsbInternet $cfg
@@ -432,47 +645,82 @@ function Invoke-GsbLoginCore($cfg, $session) {
     if ($probe.Location -and (Test-GsbTrustedUrl $cfg $probe.Location)) { $start = $probe.Location }
     elseif ($probe.Location) { Write-GsbLog "Yonlendirme portal disi bir adrese gidiyor, kullanilmadi: $(([Uri]$probe.Location).Host)" }
     try {
-        $r = Invoke-GsbWeb $start $session
-        $baseUrl = if ($r.BaseResponse.ResponseUri) { $r.BaseResponse.ResponseUri.AbsoluteUri } else { $start }
-        $forms = Get-GsbForms $r.Content $baseUrl
-        if (-not ($forms | Where-Object { $_.Inputs | Where-Object { $_.Type -eq 'password' } }) -and $start -ne $cfg.PortalUrl) {
-            $r = Invoke-GsbWeb $cfg.PortalUrl $session
-            $baseUrl = $r.BaseResponse.ResponseUri.AbsoluteUri
-            $forms = Get-GsbForms $r.Content $baseUrl
-        }
-        if (-not (Test-GsbTrustedUrl $cfg $baseUrl)) {
-            Write-GsbLog "GUVENLIK: Giris sayfasi portal disi bir adrese yonlendi ($(([Uri]$baseUrl).Host)). TC/sifre gonderilmedi."
+        $kicks = 0
+        :attempts for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $page = Open-GsbLoginPage $cfg $session $start
+            if ($page -is [string]) { return $page }
+            switch ($page.Kind) {
+                'LoggedIn' { Write-GsbLog 'Portal oturumu zaten acik.'; [void](Update-GsbQuotaFromPage $page); return 'OK' }
+                'Captcha'  { Write-GsbLog 'Portal guvenlik dogrulamasi (CAPTCHA) istiyor: TC/sifre gonderilmedi. Tarayicidan bir kez giris yapin.'; return 'Captcha' }
+                'MaxDevice' {
+                    $res = Resolve-GsbMaxDevice $cfg $session $page $allowKick ([ref]$kicks)
+                    if ($res -ne 'Kicked') { return $res }
+                    $start = $cfg.PortalUrl; continue attempts
+                }
+            }
+            $plan = Get-GsbLoginPlan $page.Forms $cfg 'X' 'X'
+            if (-not $plan) {
+                Write-GsbLog "Giris formu bulunamadi ($($page.Url)). GSB-Teshis.ps1 ile sayfayi inceleyin."
+                return 'NoForm'
+            }
+            if (-not (Test-GsbTrustedUrl $cfg $plan.Action)) {
+                Write-GsbLog "GUVENLIK: Giris formu portal disi bir adrese gonderiyor ($(([Uri]$plan.Action).Host)). TC/sifre gonderilmedi."
+                return 'Error'
+            }
+            $plan = Get-GsbLoginPlan $page.Forms $cfg $cred.UserName $cred.GetNetworkCredential().Password
+            Write-GsbLog "Giris deneniyor: $($plan.Method) $($plan.Action) alanlar=[$($plan.UserField), $($plan.PassField)]"
+            $r2 = Invoke-GsbWeb $plan.Action $session 'POST' $plan.Body
+            $plan = $null
+            $url2 = if ($r2.BaseResponse.ResponseUri) { $r2.BaseResponse.ResponseUri.AbsoluteUri } else { $cfg.PortalUrl }
+            $kind2 = Get-GsbPageKind $r2.Content $url2 -AfterPost
+            switch ($kind2) {
+                'MaxDevice' {
+                    if (-not (Test-GsbTrustedUrl $cfg $url2)) { Write-GsbLog 'GUVENLIK: Baska cihaz sayfasi portal disinda, islem yapilmadi.'; return 'Error' }
+                    $p2 = [pscustomobject]@{ Kind = $kind2; Url = $url2; Content = [string]$r2.Content; Forms = @(Get-GsbForms $r2.Content $url2) }
+                    $res = Resolve-GsbMaxDevice $cfg $session $p2 $allowKick ([ref]$kicks)
+                    if ($res -ne 'Kicked') { return $res }
+                    $start = $cfg.PortalUrl; continue attempts
+                }
+                'Captcha' { Write-GsbLog 'Giristen sonra CAPTCHA istendi. Tarayicidan bir kez giris yapin.'; return 'Captcha' }
+                'BadCredentials' { Write-GsbLog 'Portal: TC kimlik no veya sifre hatali.'; return 'BadCredentials' }
+            }
+            Start-Sleep -Seconds 2
+            if ($kind2 -eq 'LoggedIn' -or (Test-GsbInternet $cfg).State -eq 'Online') {
+                $msg = if ($kicks -gt 0) { 'Diger cihaz cikarildi ve giris yapildi.' } else { 'Giris basarili.' }
+                Write-GsbLog $msg
+                if ($kind2 -eq 'LoggedIn' -and (Test-GsbTrustedUrl $cfg $url2)) { [void](Update-GsbQuotaFromHtmlSafe $r2.Content) } else { [void](Update-GsbQuotaCore $cfg $session) }
+                return 'OK'
+            }
+            if ($kind2 -eq 'LoginForm') { Write-GsbLog 'Giris sonrasi yine giris formu geldi (sifre hatali olabilir ya da portal yogun).'; return 'LoginBounced' }
+            Write-GsbLog 'Giris gonderildi ama internet yok.'
             return 'Error'
         }
-        $plan = Get-GsbLoginPlan $forms $cfg 'X' 'X'
-        if ($plan -and -not (Test-GsbTrustedUrl $cfg $plan.Action)) {
-            Write-GsbLog "GUVENLIK: Giris formu portal disi bir adrese gonderiyor ($(([Uri]$plan.Action).Host)). TC/sifre gonderilmedi."
-            return 'Error'
-        }
-        if ($plan) { $plan = Get-GsbLoginPlan $forms $cfg $cred.UserName $cred.GetNetworkCredential().Password }
-        if (-not $plan) {
-            if (Get-GsbLogoutPlan $forms) { Write-GsbLog 'Portal zaten oturum acik gosteriyor (cikis butonu var).'; return 'OK' }
-            Write-GsbLog "Giris formu bulunamadi ($baseUrl). GSB-Teshis.ps1 ile sayfayi inceleyin."
-            return 'NoForm'
-        }
-        Write-GsbLog "Giris deneniyor: $($plan.Method) $($plan.Action) alanlar=[$($plan.UserField), $($plan.PassField)]"
-        $r2 = Invoke-GsbWeb $plan.Action $session 'POST' $plan.Body
-        $plan = $null
-        Start-Sleep -Seconds 2
-        if ((Test-GsbInternet $cfg).State -eq 'Online') { Write-GsbLog 'Giris basarili, internet var.'; return 'OK' }
-        $after = Get-GsbForms $r2.Content $r2.BaseResponse.ResponseUri.AbsoluteUri
-        if ($after | Where-Object { $_.Inputs | Where-Object { $_.Type -eq 'password' } }) {
-            Write-GsbLog 'Giris sonrasi yine giris formu geldi: TC/sifre hatali olabilir.'
-            return 'BadCredentials'
-        }
-        if (Get-GsbLogoutPlan $after) { Write-GsbLog 'Portal oturumu acildi ama internet testi henuz gecmedi.'; return 'OK' }
-        Write-GsbLog 'Giris gonderildi ama internet yok.'
-        return 'Error'
+        Write-GsbLog 'Diger cihaz sonlandirildiktan sonra da giris tamamlanamadi.'
+        return 'OtherDevice'
     } catch {
         Write-GsbLog "Giris hatasi: $($_.Exception.Message)"
         return 'Error'
     }
 }
+
+# Baska cihaz bagli: izin varsa sonlandir. Donus: 'Kicked' (tekrar giris dene) | 'OtherDevice' | 'Error'
+function Resolve-GsbMaxDevice($cfg, $session, $page, [bool]$allowKick, [ref]$kicks) {
+    Write-GsbLog 'Portal: hesabinizda baska bir cihaz bagli (maksimum cihaz hakki dolu).'
+    if (-not $allowKick -or [string]$cfg.OtherDevicePolicy -eq 'never') { return 'OtherDevice' }
+    if ($kicks.Value -ge 2) { return 'OtherDevice' }
+    $kicks.Value++
+    if (-not (Invoke-GsbKickOtherDevice $cfg $session $page.Content $page.Url)) { return 'OtherDevice' }
+    Write-GsbLog 'Diger cihazin oturumu sonlandirildi, portalin serbest kalmasi bekleniyor.'
+    Start-Sleep -Seconds 2
+    return 'Kicked'
+}
+
+function Update-GsbQuotaFromHtmlSafe([string]$html) {
+    $p = Get-GsbQuotaFromHtml $html
+    if ($p) { Save-GsbQuota $p; Write-GsbLog ("Kota: " + (Format-GsbQuota (Get-GsbSavedQuota))) }
+    return $p
+}
+function Update-GsbQuotaFromPage($page) { return (Update-GsbQuotaFromHtmlSafe $page.Content) }
 
 # Portaldan cikis. Donus: $true (cikis yapildi) / $false
 function Invoke-GsbLogout($cfg, $session) {
@@ -485,53 +733,60 @@ function Invoke-GsbLogout($cfg, $session) {
     return ($r -eq $true)
 }
 
+function Test-GsbLoggedOut($cfg) {
+    Start-Sleep -Seconds 2
+    if ((Test-GsbInternet $cfg).State -eq 'Online') { return $false }
+    return $true
+}
+
 function Invoke-GsbLogoutCore($cfg, $session) {
     if (-not $session) { $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession }
-    $done = $false
+    $sent = $false
     try {
         $r = Invoke-GsbWeb $cfg.PortalUrl $session
-        $forms = Get-GsbForms $r.Content $r.BaseResponse.ResponseUri.AbsoluteUri
-        $plan = Get-GsbLogoutPlan $forms
-        if ($plan) {
-            Write-GsbLog "Cikis formu gonderiliyor: $($plan.Method) $($plan.Action)"
-            if ($plan.Method -eq 'GET') { Invoke-GsbWeb $plan.Action $session 'GET' $null | Out-Null }
-            else { Invoke-GsbWeb $plan.Action $session 'POST' $plan.Body | Out-Null }
-            $done = $true
-            # Hala internet varsa PrimeFaces ajax gonderimiyle bir daha dene (butonun onclick'i PrimeFaces.ab)
-            Start-Sleep -Seconds 2
-            if ($plan.Button -and (Test-GsbInternet $cfg).State -eq 'Online') {
-                $ajax = [ordered]@{}
-                foreach ($k in $plan.Body.Keys) { $ajax[$k] = $plan.Body[$k] }
-                $ajax['javax.faces.partial.ajax'] = 'true'
-                $ajax['javax.faces.source'] = $plan.Button
-                $ajax['javax.faces.partial.execute'] = '@all'
-                $ajax[$plan.Button] = $plan.Button
-                Write-GsbLog "Cikis ajax ile tekrar deneniyor: $($plan.Button)"
-                try { Invoke-GsbWeb $plan.Action $session 'POST' $ajax @{ 'Faces-Request' = 'partial/ajax'; 'X-Requested-With' = 'XMLHttpRequest' } | Out-Null }
-                catch { Write-GsbLog "Ajax cikis hatasi: $($_.Exception.Message)" }
-            }
-        } else {
-            # sayfada cikis linki var mi?
-            $m = [regex]::Match($r.Content, '(?is)<a\b[^>]*href\s*=\s*["'']([^"'']*(?:logout|cikis)[^"'']*)["'']')
-            if ($m.Success) {
-                $u = ([Uri]::new($r.BaseResponse.ResponseUri, [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value))).AbsoluteUri
-                Write-GsbLog "Cikis linki: $u"
-                Invoke-GsbWeb $u $session | Out-Null
-                $done = $true
-            }
+        $url = $r.BaseResponse.ResponseUri.AbsoluteUri
+        if (-not (Test-GsbTrustedUrl $cfg $url)) { Write-GsbLog 'GUVENLIK: Portal sayfasi portal disi adrese gitti, cikis yapilmadi.'; return $false }
+        $kind = Get-GsbPageKind $r.Content $url
+        if ($kind -eq 'LoginForm') { Write-GsbLog 'Portalda acik oturum yok (zaten cikis yapilmis).'; return $true }
+        if ($kind -eq 'MaxDevice') { Write-GsbLog 'Portal "baska cihaz bagli" sayfasini gosteriyor; bu cihazda kapatilacak oturum yok.'; return $true }
+        $plan = Get-GsbLogoutPlan (Get-GsbForms $r.Content $url)
+        if ($plan -and -not (Test-GsbTrustedUrl $cfg $plan.Action)) { Write-GsbLog "GUVENLIK: Cikis formu portal disi adrese gidiyor ($($plan.Action))."; $plan = $null }
+        if ($plan -and $plan.Button) {
+            # GSB portali (PrimeFaces): "End Session" butonu ajax ile gonderilir.
+            $ajax = [ordered]@{}
+            foreach ($k in $plan.Body.Keys) { $ajax[$k] = $plan.Body[$k] }
+            $ajax['javax.faces.partial.ajax'] = 'true'
+            $ajax['javax.faces.source'] = $plan.Button
+            $ajax['javax.faces.partial.execute'] = '@all'
+            $ajax[$plan.Button] = $plan.Button
+            $origin = 'https://' + ([Uri]$cfg.PortalUrl).Host
+            $headers = @{ 'Faces-Request' = 'partial/ajax'; 'X-Requested-With' = 'XMLHttpRequest'; 'Accept' = 'text/xml, application/xml, */*; q=0.01'; 'Referer' = $url; 'Origin' = $origin }
+            Write-GsbLog "Cikis gonderiliyor: $($plan.Button)"
+            try {
+                $a = Invoke-GsbWeb $plan.Action $session 'POST' $ajax $headers
+                $sent = $true
+                if ([string]$a.Content -match '(?i)<error') { Write-GsbLog 'Portal cikis istegine hata dondu.' }
+            } catch { Write-GsbLog "Ajax cikis hatasi: $($_.Exception.Message)" }
+            if ($sent -and (Test-GsbLoggedOut $cfg)) { Write-GsbLog 'Portal oturumu kapatildi.'; return $true }
+            # Yedek: ayni formu normal (ajax olmayan) gonderim
+            Write-GsbLog 'Cikis normal form gonderimiyle tekrar deneniyor.'
+            try { Invoke-GsbWeb $plan.Action $session 'POST' $plan.Body | Out-Null; $sent = $true } catch { Write-GsbLog "Cikis hatasi: $($_.Exception.Message)" }
+        } elseif ($plan) {
+            try {
+                if ($plan.Method -eq 'GET') { Invoke-GsbWeb $plan.Action $session 'GET' $null | Out-Null } else { Invoke-GsbWeb $plan.Action $session 'POST' $plan.Body | Out-Null }
+                $sent = $true
+            } catch { Write-GsbLog "Cikis hatasi: $($_.Exception.Message)" }
         }
     } catch { Write-GsbLog "Cikis sayfasi hatasi: $($_.Exception.Message)" }
-    if (-not $done) {
+    if (-not $sent) {
         foreach ($u in $cfg.LogoutUrls) {
-            try { Invoke-GsbWeb $u $session | Out-Null; Write-GsbLog "Cikis URL denendi: $u"; $done = $true; break } catch {}
+            if (-not (Test-GsbTrustedUrl $cfg $u)) { continue }
+            try { Invoke-GsbWeb $u $session | Out-Null; Write-GsbLog "Cikis URL denendi: $u"; $sent = $true; break } catch {}
         }
     }
-    if ($done) {
-        # Gercekten cikildi mi? Cikistan sonra internet testi gecmemeli.
-        Start-Sleep -Seconds 2
-        if ((Test-GsbInternet $cfg).State -eq 'Online') { Write-GsbLog 'Cikis istegi gonderildi ama internet hala var: portal oturumu kapanmamis.'; $done = $false }
-    }
-    return $done
+    if ($sent -and (Test-GsbLoggedOut $cfg)) { Write-GsbLog 'Portal oturumu kapatildi.'; return $true }
+    if ($sent) { Write-GsbLog 'Cikis istegi gonderildi ama internet hala var: portal oturumu kapanmamis.' }
+    return $false
 }
 
 # GSB portalina yonlendiriliyor muyuz? (Windows agi "Tanimlaniyor" gosterirken de calisir)

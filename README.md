@@ -43,6 +43,15 @@ Simgenin renkleri: 🟢 internet var · 🟡 bağlanıyor · 🔴 internet yok �
 
 Gereksinimler: Windows 10/11 ve Windows PowerShell 5.1 (Windows'ta hazır gelir). Ek bir program kurmaya gerek yok.
 
+## Giriş sırasında karşılaşılabilecek durumlar
+- **Hesabın başka bir cihazda açık** ("maksimum cihaz hakkı dolu"): Simge kırmızı olur ve bildirim çıkar. Sağ tık menüsünde **Diğer cihazı çıkar ve bağlan** belirir; tıklarsan diğer cihazın oturumu sonlandırılır ve bu bilgisayarla giriş yapılır. Bu sırada script 5 dakikada bir yeniden dener, yani diğer cihaz kendiliğinden çıkarsa giriş kendiliğinden olur. `ayarlar.json` içindeki `OtherDevicePolicy` ayarı:
+  - `"ask"` (varsayılan): menüden onay bekler.
+  - `"auto"`: sormadan diğer cihazı çıkarır.
+  - `"never"`: asla çıkarmaz.
+- **TC/şifre hatalı:** Hesabın kilitlenmemesi için otomatik giriş **durur**. Sağ tık → *TC / şifreyi değiştir* ya da *Şimdi bağlan* ile tekrar başlar. Portal belirgin bir hata göstermeden giriş formuna 3 kez üst üste geri dönerse de durur.
+- **CAPTCHA (güvenlik doğrulaması):** Script şifreyi göndermez ve durur. Bir kez tarayıcıdan giriş yap, sonra *Şimdi bağlan*'a tıkla.
+- **Kota:** Giriş yapıldığında kalan kota okunur ve sağ tık menüsünde, simgenin üzerine gelince de görünür (ör. *Kalan 31,2 / 32 GB (bitiş 31.12.2026)*). *Kotayı yenile* ile güncellenir. Ana kota `LowQuotaGB` (varsayılan 2 GB) altına inince bir kez uyarır. Yalnızca paket bilgileri (`kota.json`) kaydedilir; adın ya da TC'n kaydedilmez.
+
 ## GoodbyeDPI kullanıyorsan
 GoodbyeDPI'ın DNS yönlendirmesi (ör. `--dns-addr 1.1.1.1`) açıkken `wifi.gsb.gov.tr` adresi çözülemez, çünkü bu ad yalnızca GSB'nin kendi DNS'inde vardır. Bu durumda giriş sayfası açılmaz ve Windows ağı "Unidentified network" (Tanımlanamayan ağ) olarak gösterir.
 
@@ -63,6 +72,12 @@ GoodbyeDPI'ın DNS yönlendirmesi (ör. `--dns-addr 1.1.1.1`) açıkken `wifi.gs
 * Simge kırmızı kalıyorsa sağ tık → **Günlüğü aç** ve son satırlara bak.
 * Giriş formu ya da çıkış butonu bulunamıyorsa sağ tık → **Teşhis raporu oluştur**. Masaüstünde `GSB-teshis.txt` oluşur.
 * Script giriş formunu ve çıkış butonunu portal sayfasından kendisi okur (Spring `j_spring_security_check` girişi, JSF/PrimeFaces "End Session" çıkışı). Portal değişirse `ayarlar.json` içindeki `LoginAction`, `UserField` ve `PassField` alanlarıyla elle ayarlanabilir.
+
+## Testler
+Gerçek portala, WiFi'ye ya da GoodbyeDPI'a dokunmadan, sahte portal yanıtlarıyla bütün akışları dener: normal giriş, hatalı şifre, CAPTCHA, başka cihaz, sahte siteye yönlendirme, çıkış ve kota.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\GSB-Testler.ps1
+```
 
 ## Lisans
 MIT. Ayrıntılar için [LICENSE](LICENSE) dosyasına bak.
